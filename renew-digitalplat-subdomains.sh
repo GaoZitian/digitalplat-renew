@@ -73,37 +73,63 @@ else
 fi
 
 # 解析域名数据
-jq -r '.[] | [.name, .status, .expiry_date, .slot_type, .lifecycle_type] | @tsv' <<<"$domain_list" | \
+# 真实 API 字段: domain / status / expires_at / slot_type / lifecycle_type
+# 空值用 "-" 占位：bash read 遇到连续 tab 会吞列导致错位
+jq -r '(. // [])[] | [
+    (.name // .domain // "-"),
+    (.status // "-"),
+    (.expiry_date // .expires_at // "-"),
+    (.slot_type // "-"),
+    (.lifecycle_type // "-")
+] | @tsv' <<<"$domain_list" | \
     while IFS=$'\t' read -r name status expiry_date slot_type lifecycle_type; do
+        [[ "$name" == "-" ]] && continue
         echo "$name|$status|$expiry_date|$slot_type|$lifecycle_type"
     done > /tmp/digitalplat_domains_$$
 
-# 如果没有解析到数据，尝试字段名不同的情况
-if [[ ! -s /tmp/digitalplat_domains_$$ ]]; then
-    echo "警告: 未解析到数据，尝试其他字段名..." >&2
-    jq -r '.[] | [.name // .domain, .status // .state, .expiry_date // .expiry // .expire, .slot_type // .slot, .lifecycle_type // .lifecycle // .type] | @tsv' <<<"$domain_list" | \
-        while IFS=$'\t' read -r name status expiry_date slot_type lifecycle_type; do
-            if [[ -n "$name" && "$name" != "null" ]]; then
-                echo "${name}|${status}|${expiry_date}|${slot_type}|${lifecycle_type}"
-            fi
-        done > /tmp/digitalplat_domains_$$
-fi
-
 echo "已解析 $(wc -l < /tmp/digitalplat_domains_$$) 个域名" >&2
 
-# 判断是否需要续期
+# 计算到期信息（跨平台：python3 算天数，不依赖 GNU date -d）
+# 输出: days is_perm  —— days 剩余天数（已过期负数）；is_perm yes/no
+calc_days() {
+    python3 - "$1" <<'PY'
+import sys
+from datetime import datetime, timezone
+
+expiry = (sys.argv[1] or "").strip()
+if not expiry or expiry.lower() in ("null", "none", "permanent", "永久", "lifetime"):
+    print("-1 yes")
+    sys.exit(0)
+dt = None
+for fmt in ("%Y-%m-%d", "%Y%m%d", "%Y-%m-%d %H:%M:%S"):
+    try:
+        dt = datetime.strptime(expiry, fmt).replace(tzinfo=timezone.utc)
+        break
+    except ValueError:
+        continue
+if dt is None:
+    try:
+        dt = datetime.fromisoformat(expiry.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        print("-1 yes")
+        sys.exit(0)
+days = (dt.date() - datetime.now(timezone.utc).date()).days
+print(f"{days} no")
+PY
+}
+
+# 判断是否需要续期（供控制台表格使用；通知部分直接用 calc_days）
 needs_renewal() {
     local expiry="$1"
-    if [[ "$expiry" == "null" || -z "$expiry" || "$expiry" == "permanent" || "$expiry" == "PERMANENT" ]]; then
+    local days is_perm
+    read -r days is_perm <<<"$(calc_days "$expiry")"
+    if [[ "$is_perm" == "yes" ]]; then
         echo "no"
         return
     fi
-    local expiry_epoch
-    expiry_epoch=$(date -d "$expiry" +%s 2>/dev/null) || { echo "no"; return; }
-    local now_epoch
-    now_epoch=$(date +%s)
-    local days_left=$(( (expiry_epoch - now_epoch) / 86400 ))
-    if (( days_left <= RENEWAL_WINDOW_DAYS )); then
+    if (( days <= RENEWAL_WINDOW_DAYS )); then
         echo "yes"
     else
         echo "no"
@@ -124,53 +150,39 @@ while IFS='|' read -r name status expiry_date slot_type lifecycle_type; do
 done < /tmp/digitalplat_domains_$$
 
 # 构建 Telegram 通知
+# 样式与 aa9b9c6 相同：逐行列出全部域名状态 + 统计 + 手动续期提示
 notification_lines=()
-notification_lines+=("<b>DigitalPlat 域名到期检查</b>")
+notification_lines+=("<b>DigitalPlat 域名状态</b>")
 notification_lines+=("")
 
-renewal_needed=0
-renewal_count=0
+total=0
+in_final_window=0
 
 while IFS='|' read -r name status expiry_date slot_type lifecycle_type; do
     [[ -z "$name" || "$name" == "null" ]] && continue
-    renew=$(needs_renewal "$expiry_date")
-    if [[ "$renew" == "yes" ]]; then
-        ((renewal_needed++)) || true
-        notification_lines+=("⚠️ <code>${name}</code> - 到期: ${expiry_date} | 需续期")
-    fi
-    # 永久到期判断
-    if [[ "$expiry_date" == "permanent" || "$expiry_date" == "PERMANENT" || "$expiry_date" == "null" || -z "$expiry_date" ]]; then
-        is_permanent="是"
-    else
-        is_permanent="否"
-    fi
-    ((renewal_count++)) || true
-done < /tmp/digitalplat_domains_$$
+    ((total++)) || true
 
-# 重新遍历，构建域名详情列表
-detail_lines=()
-while IFS='|' read -r name status expiry_date slot_type lifecycle_type; do
-    [[ -z "$name" || "$name" == "null" ]] && continue
-    if [[ "$expiry_date" == "permanent" || "$expiry_date" == "PERMANENT" || "$expiry_date" == "null" || -z "$expiry_date" ]]; then
-        is_permanent="是"
-    else
-        is_permanent="否"
+    read -r days is_perm <<<"$(calc_days "$expiry_date")"
+
+    if [[ "$is_perm" == "yes" ]]; then
+        notification_lines+=("♾️ <code>${name}</code> — 永久")
+        continue
     fi
-    detail_lines+=("<code>${name}</code> | 永久: ${is_permanent}")
+
+    if (( days < 0 )); then
+        notification_lines+=("❌ <code>${name}</code> — ${expiry_date} | 已过期 $(( -days )) 天")
+    elif (( days <= RENEWAL_WINDOW_DAYS )); then
+        ((in_final_window++)) || true
+        notification_lines+=("⚠️ <code>${name}</code> — ${expiry_date} (剩 ${days} 天) | 窗口内")
+    else
+        notification_lines+=("🟢 <code>${name}</code> — ${expiry_date} (剩 ${days} 天)")
+    fi
 done < /tmp/digitalplat_domains_$$
 
 notification_lines+=("")
-notification_lines+=("📊 共 ${renewal_count} 个域名")
-notification_lines+=("")
-notification_lines+=("⚠️ ${renewal_needed} 个域名需在 120 天内续期")
+notification_lines+=("📊 共 ${total} 个域名 | 窗口内 ${in_final_window} 个")
 notification_lines+=("")
 notification_lines+=("🔗 <a href=\"https://dash.domain.digitalplat.org/dashboard\">前往 Dashboard 续期</a>")
-notification_lines+=("")
-notification_lines+=("⚠️ API 未暴露 renewal 接口，需手动在 dashboard 操作")
-
-if (( renewal_needed == 0 )); then
-    notification_lines+=("✅ 所有域名无需续期")
-fi
 
 # 发送 Telegram 通知
 message=""
